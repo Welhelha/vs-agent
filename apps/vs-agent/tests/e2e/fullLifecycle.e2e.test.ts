@@ -21,6 +21,8 @@ import {
   type DidResolver,
   LogLevel,
 } from '@credo-ts/core'
+import { ed25519 } from '@noble/curves/ed25519.js'
+import { DIDLog, resolveDIDFromLog, type Verifier } from 'didwebvh-ts'
 import {
   VT_FLOW_ONBOARDING_REQUEST_TYPE,
   VtCredentialState,
@@ -28,6 +30,7 @@ import {
   VtFlowRole,
   VtFlowState,
 } from '@verana-labs/credo-ts-didcomm-vt-flow'
+import { computeCredentialDigestJCS } from '@verana-labs/verre'
 import { computeSchemaDigest } from '@verana-labs/vs-agent-model'
 import type { EcsClaims } from '@verana-labs/vs-agent-sdk'
 
@@ -80,7 +83,39 @@ import {
 } from '../helpers'
 
 const RUN_ID = String(Date.now())
+const DATA_INTEGRITY_CRYPTOSUITE = 'mldsa44-jcs-2024'
 const PP_VALIDATE = '/verana.pp.v1.MsgSetParticipantOPToValidated'
+
+class Ed25519LogVerifier implements Verifier {
+  async verify(signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array): Promise<boolean> {
+    try {
+      return ed25519.verify(signature, message, publicKey)
+    } catch {
+      return false
+    }
+  }
+}
+
+function expectMldsaProof(value: unknown, proofPurpose: 'assertionMethod' | 'authentication') {
+  const proofs = Array.isArray((value as { proof?: unknown })?.proof)
+    ? (value as { proof: unknown[] }).proof
+    : [(value as { proof?: unknown })?.proof]
+  const proof = proofs[0] as {
+    cryptosuite?: string
+    proofPurpose?: string
+    proofValue?: string
+    verificationMethod?: string
+  }
+  expect(proof).toMatchObject({
+    type: 'DataIntegrityProof',
+    cryptosuite: DATA_INTEGRITY_CRYPTOSUITE,
+    proofPurpose,
+  })
+  expect(proof.proofValue).toMatch(/^u/)
+  if (!proof.proofValue) throw new Error('ML-DSA proof has no proofValue')
+  expect(Buffer.from(proof.proofValue.slice(1), 'base64url')).toHaveLength(2420)
+  expect(proof.verificationMethod).toMatch(/^did:webvh:.*#u/)
+}
 const PP_SESSION = '/verana.pp.v1.MsgCreateOrUpdateParticipantSession'
 const PP_START_OP = '/verana.pp.v1.MsgStartParticipantOP'
 
@@ -162,6 +197,7 @@ describe('v4 full lifecycle on a live chain and indexer', () => {
 
   // [VSA-VTI-VTJSC]: the Ecosystem DID Document carries each VTJSC, and no Ecosystem agent runs here
   const ecosystemServices: DidDocumentService[] = []
+  let publishedVtjsc: Record<string, unknown> | undefined
   const ecosystemResolver: DidResolver = {
     supportedMethods: ['example'],
     allowsCaching: false,
@@ -174,6 +210,7 @@ describe('v4 full lifecycle on a live chain and indexer', () => {
   }
   const publishVtjsc = (schemaId: number, vtjsc: { id: string }) => {
     const serviceEndpoint = `https://ecosystem/vt/schemas-${schemaId}-c-vp.json`
+    publishedVtjsc = vtjsc as Record<string, unknown>
     mockResponses[serviceEndpoint] = { verifiableCredential: [vtjsc] }
     ecosystemServices.push(
       new DidDocumentService({
@@ -250,6 +287,7 @@ describe('v4 full lifecycle on a live chain and indexer', () => {
       veranaChain: validatorChain,
       indexer,
       vtFlowOptions: {
+        dataIntegrityCryptosuite: DATA_INTEGRITY_CRYPTOSUITE,
         assertVerifiableService: async ({ peerDid }) => !peerDid.startsWith('did:peer:'),
         autoIssueCredentialOnRequest: true,
         onBeforeCredentialIssued: async ({ record, credential }) =>
@@ -281,6 +319,11 @@ describe('v4 full lifecycle on a live chain and indexer', () => {
         precomputedDigestSRI: await computeSchemaDigest(JSON.parse(ecsSchema('OrganizationCredential'))),
       }),
     )
+    expectMldsaProof(publishedVtjsc, 'assertionMethod')
+    const [validatorDidRecord] = await validator.dids.getCreatedDids({ did: validator.did })
+    const didLog = validatorDidRecord.metadata.get('log') as DIDLog
+    const resolvedDid = await resolveDIDFromLog(didLog, { verifier: new Ed25519LogVerifier() })
+    expect(resolvedDid.did).toBe(validator.did)
 
     applicant = await startAgent({
       label: 'Applicant',
@@ -289,6 +332,7 @@ describe('v4 full lifecycle on a live chain and indexer', () => {
       veranaChain: seederChain,
       indexer,
       vtFlowOptions: {
+        dataIntegrityCryptosuite: DATA_INTEGRITY_CRYPTOSUITE,
         assertVerifiableService: async ({ peerDid }) => !peerDid.startsWith('did:peer:'),
         autoAcceptCredentialOffer: true,
         autoAcceptIssuanceRequest: true,
@@ -370,6 +414,36 @@ describe('v4 full lifecycle on a live chain and indexer', () => {
         logger,
       )
       await bootstrap.run()
+      const linkedVpServiceIds = await until(async () => {
+        const [didRecord] = await applicant.dids.getCreatedDids({ did: applicant.did })
+        const serviceIds = (didRecord.didDocument?.service ?? []).map(service => service.id)
+        return serviceIds.includes(`${applicant.did}#vpr-schemas-org-vtc-vp`) &&
+          serviceIds.includes(`${applicant.did}#vpr-schemas-service-vtc-vp`)
+          ? serviceIds
+          : undefined
+      })
+      expect(linkedVpServiceIds).toContain(`${applicant.did}#vpr-schemas-org-vtc-vp`)
+      expect(linkedVpServiceIds).toContain(`${applicant.did}#vpr-schemas-service-vtc-vp`)
+      const orgJscUrl = await resolveJsonSchemaCredentialId(
+        applicant,
+        indexer,
+        orgSchemaId,
+        seederChain.getChainId,
+      )
+      const [applicantDidRecord] = await applicant.dids.getCreatedDids({ did: applicant.did })
+      const orgCredential = applicantDidRecord.metadata.get('_vt/vtc')?.[orgJscUrl]?.credential as
+        | Record<string, unknown>
+        | undefined
+      const orgVp = applicantDidRecord.metadata.get('_vt/vtc')?.[orgJscUrl]?.verifiablePresentation as
+        | Record<string, unknown>
+        | undefined
+      if (!orgCredential) throw new Error('Self-issued Organization credential was not stored')
+      if (!orgVp) throw new Error('Self-issued Organization Linked VP was not stored')
+      expectMldsaProof(orgCredential, 'assertionMethod')
+      expectMldsaProof(orgVp, 'authentication')
+      expect(
+        await indexer.getDigest(computeCredentialDigestJCS(orgCredential as never, 'sha384')),
+      ).toBeDefined()
 
       const holderOp = await until(async () => {
         const list = await indexer.listParticipants({ did: applicant.did!, role: ParticipantRole.Holder })
@@ -429,6 +503,36 @@ describe('v4 full lifecycle on a live chain and indexer', () => {
       const credentials = await applicant.w3cV2Credentials.getAll()
       expect(credentials.length).toBeGreaterThan(0)
       const credentialCountBeforeRevoke = credentials.length
+      const [validatorDidRecord] = await validator.dids.getCreatedDids({ did: validator.did })
+      const issuedExchange = await applicant.didcomm.credentials.getById(
+        validatedRecord.credentialExchangeRecordId!,
+      )
+      const issuedFormatData = await applicant.didcomm.credentials.getFormatData(issuedExchange.id)
+      const issuedCredential = (
+        issuedFormatData.credential as
+          | { dataIntegrity?: { credential?: Record<string, unknown> } }
+          | undefined
+      )?.dataIntegrity?.credential
+      expect(issuedCredential).toBeDefined()
+      expectMldsaProof(issuedCredential, 'assertionMethod')
+      expect(await indexer.getDigest(validatedRecord.credentialDigest!)).toBeDefined()
+      expect(computeCredentialDigestJCS(issuedCredential as never, 'sha384')).toBe(
+        validatedRecord.credentialDigest,
+      )
+      const issuedProofMethod = (issuedCredential?.proof as { verificationMethod?: string })
+        .verificationMethod
+      expect(
+        validatorDidRecord.didDocument?.verificationMethod?.find(method => method.id === issuedProofMethod),
+      ).toMatchObject({
+        type: 'Multikey',
+        publicKeyMultibase: expect.stringMatching(/^u/),
+      })
+
+      await until(async () => {
+        const publication = await indexer.findParticipant(validatorParticipantId)
+        const digest = validatedRecord.credentialDigest
+        return publication && digest && (await indexer.getDigest(digest)) ? true : undefined
+      })
 
       const completedFlows = (await flowsService.listFlowsPage({ role: VtFlowRole.Validator })).items
       expect(completedFlows).toHaveLength(1)
@@ -566,6 +670,7 @@ describe('v4 full lifecycle on a live chain and indexer', () => {
         veranaChain: childChain,
         indexer,
         vtFlowOptions: {
+          dataIntegrityCryptosuite: DATA_INTEGRITY_CRYPTOSUITE,
           assertVerifiableService: async ({ peerDid }) => !peerDid.startsWith('did:peer:'),
           autoAcceptCredentialOffer: true,
           verifyCredential: async ({ record }) => {
@@ -794,7 +899,18 @@ describe('v4 full lifecycle on a live chain and indexer', () => {
       await rebind()
       const stored = await storedEntry(jscUrl)
       expect(stored?.credential?.proof?.verificationMethod).toBeDefined()
+      expectMldsaProof(stored.credential, 'assertionMethod')
+      expectMldsaProof(stored.verifiablePresentation, 'authentication')
+      const ecsDigest = computeCredentialDigestJCS(stored.credential as never, 'sha384')
+      expect(await indexer.getDigest(ecsDigest)).toBeDefined()
       const integrityData = stored.integrityData
+
+      expect((stored.verifiablePresentation.verifiableCredential[0] as Record<string, unknown>).id).toBe(
+        stored.credential.id,
+      )
+      expect(
+        await indexer.getDigest(computeCredentialDigestJCS(stored.credential as never, 'sha384')),
+      ).toBeDefined()
 
       const rotated = `${applicant.did}#rotated-key`
       const didRecord = await didRecordOf()

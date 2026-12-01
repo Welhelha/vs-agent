@@ -1,5 +1,6 @@
 import { DidCommCredentialState } from '@credo-ts/didcomm'
 import {
+  VtFlowModuleConfig,
   VtFlowRole,
   VtFlowState,
   VtFlowTxReason,
@@ -2052,8 +2053,16 @@ describe('VtFlowOrchestrator validator resume of an issuance run', () => {
       return records.get(id)
     }
     const getFormatData = vi.fn(
-      async (): Promise<unknown> => ({
+      async (id: string): Promise<unknown> => ({
         offer: { dataIntegrity: { credential: OFFERED_CREDENTIAL } },
+        credential: {
+          dataIntegrity: {
+            credential: {
+              ...OFFERED_CREDENTIAL,
+              proof: { cryptosuite: id === 'cx-1' ? 'eddsa-jcs-2022' : 'mldsa44-jcs-2024' },
+            },
+          },
+        },
       }),
     )
     const vtFlowApi = {
@@ -2075,7 +2084,17 @@ describe('VtFlowOrchestrator validator resume of an issuance run', () => {
     }
     const agent = {
       config: { logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } },
-      dependencyManager: { resolve: () => vtFlowApi },
+      context: {
+        dependencyManager: {
+          resolve: () => new VtFlowModuleConfig({ dataIntegrityCryptosuite: 'mldsa44-jcs-2024' }),
+        },
+      },
+      dependencyManager: {
+        resolve: (token: unknown) =>
+          token === VtFlowModuleConfig
+            ? new VtFlowModuleConfig({ dataIntegrityCryptosuite: 'mldsa44-jcs-2024' })
+            : vtFlowApi,
+      },
       indexer: {
         findParticipant: async () => ({
           role: HOLDER_PARTICIPANT_TYPE,
@@ -2142,10 +2161,10 @@ describe('VtFlowOrchestrator validator resume of an issuance run', () => {
       'nothing',
     ],
     [
-      'anchors again after a failed pre-flight, which sent no transaction',
+      'reissues a stale-suite credential after a failed pre-flight with no transaction',
       run(DidCommCredentialState.CredentialIssued),
       { status: VtFlowTxStatus.Failed, reason: VtFlowTxReason.InsufficientFundsAgent },
-      'issue',
+      'reissue',
     ],
   ])('a repair %s', async (_label, exchange, tx, expected) => {
     const { orchestrator, vtFlowApi, offerOnboardingCredential } = makeResumeAgent(
@@ -2156,7 +2175,10 @@ describe('VtFlowOrchestrator validator resume of an issuance run', () => {
     await orchestrator.resumeIssuance('rec-v')
 
     expect(offerOnboardingCredential).toHaveBeenCalledTimes(expected === 'offer' ? 1 : 0)
-    expect(vtFlowApi.abandonIssuanceRun).toHaveBeenCalledTimes(expected === 'offer' ? 1 : 0)
+    expect(vtFlowApi.abandonIssuanceRun).toHaveBeenCalledTimes(
+      expected === 'offer' || expected === 'reissue' ? 1 : 0,
+    )
+    expect(vtFlowApi.offerCredentialForSession).toHaveBeenCalledTimes(expected === 'reissue' ? 1 : 0)
     expect(vtFlowApi.issueCredentialForSession.mock.calls).toEqual(
       expected === 'issue' ? [[{ vtFlowRecordId: 'rec-v', credentialExchangeRecordId: 'cx-1' }]] : [],
     )

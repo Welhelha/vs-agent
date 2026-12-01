@@ -39,6 +39,14 @@ import { VtFlowRole, VtFlowState, VtFlowTxStatus, isVtFlowTxSent } from './types
 
 const DATA_INTEGRITY_OFFER_FORMAT = 'didcomm/w3c-di-vc-offer@v0.1'
 
+function dataIntegrityCryptosuiteOf(credential: { proof?: unknown } | undefined): string | undefined {
+  const proof = credential?.proof
+  const proofs = Array.isArray(proof) ? proof : [proof]
+  return proofs.find((value): value is { cryptosuite: string } =>
+    Boolean(value && typeof value === 'object' && 'cryptosuite' in value),
+  )?.cryptosuite
+}
+
 const issuing = new Set<string>()
 
 /** Public API for vt-flow; each method performs a single state transition so callers can gate each one on its own on-chain work. */
@@ -539,6 +547,39 @@ export class VtFlowApi {
     if (reissue && !storedMessage) {
       throw new CredoError(`Credential exchange '${credentialExchangeRecord.id}' has no issued credential`)
     }
+    const configuredCryptosuite =
+      options.credentialFormats?.dataIntegrity?.cryptosuite ?? this.config.dataIntegrityCryptosuite
+    const previousFormatData = reissue
+      ? ((await protocol.getFormatData(this.agentContext, credentialExchangeRecord.id)) as {
+          credential?: { dataIntegrity?: { credential?: { proof?: unknown } } }
+          offer?: { dataIntegrity?: { credential?: Record<string, unknown> } }
+        })
+      : undefined
+    const previousCredential = previousFormatData?.credential?.dataIntegrity?.credential
+    const previousCryptosuite = dataIntegrityCryptosuiteOf(previousCredential)
+    const hasConfiguredSuite = previousCryptosuite === configuredCryptosuite
+    const tx = record.issuance?.tx
+    const canReissueForSuite = tx?.status === VtFlowTxStatus.Failed && !isVtFlowTxSent(tx)
+    if (reissue && !hasConfiguredSuite && canReissueForSuite) {
+      const originalOffer = previousFormatData?.offer?.dataIntegrity?.credential
+      if (!originalOffer) {
+        throw new CredoError(
+          `Credential exchange '${credentialExchangeRecord.id}' has no original offer to reissue with the configured cryptosuite`,
+        )
+      }
+      await this.vtFlowService.abandonCredentialExchange(this.agentContext, record)
+      return this.offerCredentialForSession({
+        vtFlowRecordId: record.id,
+        issuerParticipantId: record.issuerParticipantId,
+        comment: options.comment,
+        credentialFormats: {
+          dataIntegrity: {
+            credential: originalOffer as never,
+            bindingRequired: false,
+          },
+        },
+      })
+    }
     // unlike DidCommCredentialsApi.acceptRequest, this signs without sending
     const message =
       storedMessage ??
@@ -555,11 +596,9 @@ export class VtFlowApi {
                 (await this.getIssuerVerificationMethod(
                   protocol,
                   credentialExchangeRecord.id,
-                  options.credentialFormats?.dataIntegrity.cryptosuite ??
-                    this.config.dataIntegrityCryptosuite,
+                  configuredCryptosuite,
                 )),
-              cryptosuite:
-                options.credentialFormats?.dataIntegrity.cryptosuite ?? this.config.dataIntegrityCryptosuite,
+              cryptosuite: configuredCryptosuite,
             },
           },
         })

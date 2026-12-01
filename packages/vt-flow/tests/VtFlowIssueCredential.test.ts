@@ -21,17 +21,25 @@ import { VtFlowRecord } from '../src/repository'
 import { VtFlowService } from '../src/services'
 import { VtFlowRole, VtFlowState, VtFlowTxReason, VtFlowTxStatus, VtFlowVariant } from '../src/types'
 
-const SIGNED_CREDENTIAL = { id: 'urn:uuid:vtc-1', proof: { proofValue: 'zSIG' } }
+const SIGNED_CREDENTIAL = {
+  id: 'urn:uuid:vtc-1',
+  proof: { proofValue: 'zSIG', cryptosuite: 'eddsa-jcs-2022' },
+}
+const OFFERED_CREDENTIAL = { id: 'urn:uuid:vtc-1', credentialSubject: { id: 'did:example:holder' } }
 
 const buildApi = (
   options: VtFlowModuleConfigOptions,
   exchangeState = DidCommCredentialState.RequestReceived,
   flow: Record<string, unknown> = {},
+  credentialProof = SIGNED_CREDENTIAL.proof,
 ) => {
   const sendMessage = vi.fn(async () => undefined)
   const setCredentialDigest = vi.fn(async () => undefined)
   const recordIssuance = vi.fn(async () => undefined)
-  const abandonCredentialExchange = vi.fn(async () => undefined)
+  const abandonCredentialExchange = vi.fn(async (_context: unknown, current: Record<string, unknown>) => {
+    current.credentialExchangeRecordId = undefined
+    current.issuance = undefined
+  })
   const record = {
     id: 'flow-1',
     assertRole: (role: VtFlowRole) => role,
@@ -44,7 +52,8 @@ const buildApi = (
     acceptRequest: vi.fn(async () => ({ message: { setThread: () => undefined } })),
     findCredentialMessage: vi.fn(async () => ({ setThread: () => undefined })),
     getFormatData: vi.fn(async () => ({
-      credential: { dataIntegrity: { credential: SIGNED_CREDENTIAL } },
+      credential: { dataIntegrity: { credential: { ...SIGNED_CREDENTIAL, proof: credentialProof } } },
+      offer: { dataIntegrity: { credential: OFFERED_CREDENTIAL } },
     })),
     findOfferMessage: vi.fn(async () => ({
       formats: [{ format: 'didcomm/w3c-di-vc-offer@v0.1', attachmentId: 'offer-1' }],
@@ -167,6 +176,80 @@ describe('issueCredentialForSession', () => {
     expect(recordIssuance).toHaveBeenCalledWith(expect.anything(), 'flow-1', issuance)
     expect(setCredentialDigest).not.toHaveBeenCalled()
     expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('reissues from the original offer when the stored proof suite is stale and anchoring failed before submission', async () => {
+    const abandonCredentialExchange = vi.fn(async (_context: unknown, current: Record<string, unknown>) => {
+      current.credentialExchangeRecordId = undefined
+      current.issuance = undefined
+    })
+    const record = {
+      id: 'flow-1',
+      role: VtFlowRole.Validator,
+      state: VtFlowState.CredOffered,
+      issuance: { tx: { status: VtFlowTxStatus.Failed, reason: VtFlowTxReason.PreflightError } },
+      assertRole: (role: VtFlowRole) => role,
+      assertState: () => undefined,
+    }
+    const credentialExchangeRecord = {
+      id: 'cx-1',
+      protocolVersion: 'v2',
+      connectionId: 'conn-1',
+      state: DidCommCredentialState.CredentialIssued,
+    }
+    const offerCredentialForSession = vi.fn(async () => ({ record, credentialExchangeRecord }))
+    const protocol = {
+      version: 'v2',
+      findCredentialMessage: vi.fn(async () => ({ setThread: () => undefined })),
+      getFormatData: vi.fn(async () => ({
+        credential: { dataIntegrity: { credential: SIGNED_CREDENTIAL } },
+        offer: { dataIntegrity: { credential: OFFERED_CREDENTIAL } },
+      })),
+    }
+    const config = new VtFlowModuleConfig({ dataIntegrityCryptosuite: 'mldsa44-jcs-2024' })
+    const api = new VtFlowApi(
+      {
+        getById: async () => record,
+        abandonCredentialExchange,
+        recordIssuance: vi.fn(),
+        setCredentialDigest: vi.fn(),
+      } as never,
+      { sendMessage: vi.fn() } as never,
+      { getById: async () => ({ assertReady: () => undefined }) } as never,
+      { dependencyManager: { resolve: () => ({}) } } as never,
+      config,
+      { credentialProtocols: [protocol] } as never,
+      { getById: async () => credentialExchangeRecord } as never,
+    )
+    vi.spyOn(api, 'offerCredentialForSession').mockImplementation(offerCredentialForSession as never)
+
+    await api.issueCredentialForSession({ vtFlowRecordId: 'flow-1', credentialExchangeRecordId: 'cx-1' })
+
+    expect(abandonCredentialExchange).toHaveBeenCalledWith(expect.anything(), record)
+    expect(offerCredentialForSession).toHaveBeenCalledWith({
+      vtFlowRecordId: 'flow-1',
+      issuerParticipantId: undefined,
+      comment: undefined,
+      credentialFormats: { dataIntegrity: { credential: OFFERED_CREDENTIAL, bindingRequired: false } },
+    })
+  })
+
+  it('keeps the stored signature while an anchoring transaction is submitted', async () => {
+    const onBeforeCredentialIssued = vi.fn(async () => undefined)
+    const { api, protocol } = buildApi(
+      { dataIntegrityCryptosuite: 'mldsa44-jcs-2024', onBeforeCredentialIssued },
+      DidCommCredentialState.CredentialIssued,
+      {
+        issuance: { tx: { hash: 'CD34', status: VtFlowTxStatus.Submitted } },
+      },
+    )
+
+    await issue(api).catch(() => undefined)
+
+    expect(protocol.acceptRequest).not.toHaveBeenCalled()
+    expect(onBeforeCredentialIssued).toHaveBeenCalledWith(
+      expect.objectContaining({ credential: SIGNED_CREDENTIAL }),
+    )
   })
 
   it('anchors again the credential it signed before instead of signing a new one', async () => {

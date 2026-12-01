@@ -12,6 +12,7 @@ import type { DataIntegrityCredential, DidCommDataIntegrityOfferCredentialFormat
 import { DidCommCredentialState } from '@credo-ts/didcomm'
 import {
   VtFlowApi,
+  VtFlowModuleConfig,
   VtFlowRecord,
   VtFlowRole,
   VtFlowState,
@@ -931,6 +932,39 @@ export class VtFlowOrchestrator {
     const elsewhere = !!exchange && exchange.connectionId !== record.connectionId
     if (
       !elsewhere &&
+      exchange?.state === DidCommCredentialState.CredentialIssued &&
+      tx?.status === VtFlowTxStatus.Failed &&
+      !sent
+    ) {
+      const configuredCryptosuite =
+        this.agent.context.dependencyManager.resolve(VtFlowModuleConfig).dataIntegrityCryptosuite
+      const formatData = await this.agent.didcomm.credentials.getFormatData(exchange.id)
+      const credential = (
+        formatData.credential as { dataIntegrity?: { credential?: { proof?: unknown } } } | undefined
+      )?.dataIntegrity?.credential
+      const proof = credential?.proof
+      const cryptosuite = Array.isArray(proof)
+        ? (
+            proof.find(value => value && typeof value === 'object' && 'cryptosuite' in value) as
+              | { cryptosuite?: string }
+              | undefined
+          )?.cryptosuite
+        : (proof as { cryptosuite?: string } | undefined)?.cryptosuite
+      if (cryptosuite !== configuredCryptosuite) {
+        await vtFlowApi.abandonIssuanceRun(record.id)
+        const offer = formatData.offer?.dataIntegrity?.credential
+        if (!offer) throw new Error(`the run of flow ${record.id} has no original offer to reissue`)
+        return (
+          await vtFlowApi.offerCredentialForSession({
+            vtFlowRecordId: record.id,
+            issuerParticipantId: record.issuerParticipantId,
+            credentialFormats: { dataIntegrity: { credential: offer, bindingRequired: false } },
+          })
+        ).record
+      }
+    }
+    if (
+      !elsewhere &&
       (exchange?.state === DidCommCredentialState.RequestReceived ||
         exchange?.state === DidCommCredentialState.CredentialIssued)
     ) {
@@ -941,6 +975,7 @@ export class VtFlowOrchestrator {
         })
       ).record
     }
+
     const anchored =
       tx?.status === VtFlowTxStatus.Succeeded &&
       !!exchange &&
